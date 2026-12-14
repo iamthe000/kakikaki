@@ -125,7 +125,13 @@ function saveState() {
         },
         printSize: printSizeSelect.value
     };
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch (error) {
+        // Quota exceeded (very long text) or private mode.
+        // Saving must never break typing, rendering, or printing.
+        console.warn('保存できませんでした（容量上限かプライベートモードの可能性）。', error);
+    }
 }
 
 function updateTabTitle() {
