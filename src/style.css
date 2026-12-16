@@ -86,6 +86,12 @@ body {
     white-space: nowrap;
 }
 
+.status.status-error {
+    color: #c0392b;
+    font-weight: 700;
+    white-space: normal;
+}
+
 button {
     min-height: 44px;
     border: 1px solid transparent;

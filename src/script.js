@@ -3,6 +3,9 @@ if ('serviceWorker' in navigator) {
 }
 
 const STORAGE_KEY = 'bunko-novel-editor:v4';
+// TXT読込で原稿を差し替える直前の内容の退避先（直近1世代のみ保持）
+const BACKUP_KEY = 'bunko-novel-editor:v4:backup-before-load';
+const SAVE_DEBOUNCE_MS = 700;
 const FONT_STACKS = {
     mincho: '"Yu Mincho", "Noto Serif JP", "Hiragino Mincho ProN", "BIZ UDPMincho", serif',
     gothic: '"Helvetica Neue", Arial, "Hiragino Kaku Gothic ProN", "Hiragino Sans", Meiryo, sans-serif'
@@ -45,6 +48,13 @@ const bodyFontSizeSelect = document.getElementById('bodyFontSize');
 const printSizeSelect = document.getElementById('printSize');
 
 let renderTimer = 0;
+let saveTimer = 0;
+let savePending = false;
+// 保存に失敗している間 true。ステータス欄に警告を出し続け、
+// 成功したら解除する（失敗のたびに通知を連発しないためのフラグ）。
+let saveFailed = false;
+// 直近に描画した入力の控え。同一内容での再ページネーションを避ける。
+let lastRenderedSignature = null;
 
 function applyBodySettings() {
     document.documentElement.style.setProperty('--body-font-family', FONT_STACKS[bodyFontSelect.value] || FONT_STACKS.mincho);
@@ -94,6 +104,7 @@ function loadState() {
             }
             applyBodySettings();
             applyPrintSettings();
+            updateTabTitle();
             return;
         }
     } catch (error) {
@@ -127,11 +138,47 @@ function saveState() {
     };
     try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+        if (saveFailed) {
+            saveFailed = false;
+            statusText.classList.remove('status-error');
+            // 警告文を通常のステータスに戻すため、同一内容でも再描画させる
+            lastRenderedSignature = null;
+            queueRender();
+        }
+        return true;
     } catch (error) {
         // Quota exceeded (very long text) or private mode.
-        // Saving must never break typing, rendering, or printing.
-        console.warn('保存できませんでした（容量上限かプライベートモードの可能性）。', error);
+        // Saving must never break typing, rendering, or printing,
+        // but the failure must be visible: the manuscript on screen
+        // is not persisted until a save succeeds again.
+        if (!saveFailed) {
+            console.warn('保存できませんでした（容量上限かプライベートモードの可能性）。', error);
+        }
+        saveFailed = true;
+        statusText.classList.add('status-error');
+        statusText.textContent = '⚠ 保存できていません（容量上限の可能性）。TXT保存で退避してください';
+        return false;
     }
+}
+
+// キー入力ごとの全文JSON保存を避けるためのデバウンス保存。
+// 入力が止まってから SAVE_DEBOUNCE_MS 後に1回だけ保存する。
+function scheduleSave() {
+    savePending = true;
+    window.clearTimeout(saveTimer);
+    saveTimer = window.setTimeout(flushSave, SAVE_DEBOUNCE_MS);
+}
+
+// 保留中の保存を即時に実行する。ページ離脱・印刷・読込など、
+// 「いま保存されていないと困る」場面ではこちらを使う。
+function flushSave() {
+    window.clearTimeout(saveTimer);
+    saveTimer = 0;
+    if (!savePending) {
+        return true;
+    }
+    savePending = false;
+    return saveState();
 }
 
 function updateTabTitle() {
@@ -647,7 +694,22 @@ function applyPreviewScale() {
     }
 }
 
-function renderPreview() {
+function renderSignature() {
+    return [
+        titleInput.value, authorInput.value, editor.value,
+        coverPosSelect.value, coverAlignSelect.value, coverWritingModeSelect.value,
+        titleSizeSelect.value, authorSizeSelect.value, authorPrefixInput.value,
+        bodyFontSelect.value, bodyOrientationSelect.value, bodyFontSizeSelect.value,
+        printSizeSelect.value, previewPane.clientWidth
+    ].join('\u0000');
+}
+
+function renderPreview(force = false) {
+    const signature = renderSignature();
+    if (!force && signature === lastRenderedSignature) {
+        return;
+    }
+
     const pagesElement = paginate(editor.value);
     const pages = Array.from(pagesElement.children);
     const pageCount = pages.length;
@@ -690,15 +752,27 @@ function renderPreview() {
     } else {
         statusText.textContent = `${pageCount}ページ / ${charCount.toLocaleString('ja-JP')}字`;
     }
+    if (saveFailed) {
+        // 再描画で保存失敗の警告が消えないようにする
+        statusText.classList.add('status-error');
+        statusText.textContent += ' / ⚠ 保存できていません（容量上限の可能性）。TXT保存で退避してください';
+    } else {
+        statusText.classList.remove('status-error');
+    }
     
     applyPreviewScale();
+    lastRenderedSignature = signature;
 }
 
 function queueRender() {
     window.clearTimeout(renderTimer);
+    // 全文再ページネーションは長編ほど重いので、本文が長いほど
+    // 入力が止まるまで待つ時間を延ばして間引く。
+    const length = editor.value.length;
+    const delay = length > 50000 ? 300 : length > 20000 ? 150 : 40;
     renderTimer = window.setTimeout(() => {
         renderPreview();
-    }, 40);
+    }, delay);
 }
 
 function insertAtCursor(value) {
@@ -714,11 +788,13 @@ function insertAtCursor(value) {
     const cursor = before.length + insertion.length;
     editor.focus();
     editor.setSelectionRange(cursor, cursor);
-    saveState();
+    savePending = true;
+    flushSave();
     queueRender();
 }
 
 function downloadText() {
+    flushSave();
     const titleStr = titleInput.value.trim();
     const authorStr = authorInput.value.trim();
     let content = '';
@@ -776,10 +852,23 @@ txtFileInput.addEventListener('change', async () => {
     let foundAuthor = '';
     const foundCoverSettings = {};
 
-    const isAozora = text.includes('［＃') || text.includes('｜') || text.includes('《') || text.includes('底本：');
+    // 青空文庫判定は強い手がかり（注記［＃…］・底本：・冒頭の罫線ヘッダ）
+    // がある場合のみ。ルビ記号《》や｜を含むだけの自作TXTまで
+    // 先頭2行を題名・著者に吸ってしまわないようにする。
+    const hasDashedHeader = lines.slice(0, 20).some(line => line.startsWith('-------'));
+    const isAozora = /［＃[^］]+］/.test(text) || /(^|\n)底本：/.test(text) || hasDashedHeader;
 
-    // Aozora Bunko style: line 1 is Title, line 2 is Author (if no prefix and it looks like Aozora)
-    if (isAozora && lines.length > 3 && !lines[0].includes('：') && !lines[1].includes('：')) {
+    // Aozora Bunko style: line 1 is Title, line 2 is Author.
+    // 題名・著者らしく短く、句点で終わらず、3行目が空行か罫線の場合のみ吸う。
+    // 条件を満たさなければ本文としてそのまま残す（失われるより安全）。
+    const looksLikeTitleAuthor =
+        lines.length > 3 &&
+        lines[0].trim() !== '' && lines[0].trim().length <= 100 &&
+        lines[1].trim() !== '' && lines[1].trim().length <= 50 &&
+        !lines[0].includes('：') && !lines[1].includes('：') &&
+        !/[。、！？]$/.test(lines[0].trim()) && !/[。、！？]$/.test(lines[1].trim()) &&
+        (lines[2].trim() === '' || lines[2].startsWith('-------'));
+    if (isAozora && looksLikeTitleAuthor) {
         foundTitle = lines[0].trim();
         foundAuthor = lines[1].trim();
         bodyStartIndex = 2;
@@ -872,9 +961,11 @@ txtFileInput.addEventListener('change', async () => {
         }
     }
 
-    // Strip Aozora footer (starts with "底本：")
+    // Strip Aozora footer (starts with "底本：").
+    // 末尾付近にある場合のみ。本文中で「底本：」に言及した行から
+    // 後ろを丸ごと消してしまわないようにする。
     let footerStartIndex = -1;
-    for (let i = contentLines.length - 1; i >= 0; i--) {
+    for (let i = contentLines.length - 1; i >= Math.max(0, contentLines.length - 40); i--) {
         if (contentLines[i].trim().startsWith('底本：')) {
             footerStartIndex = i;
             break;
@@ -882,6 +973,42 @@ txtFileInput.addEventListener('change', async () => {
     }
     if (footerStartIndex !== -1) {
         contentLines = contentLines.slice(0, footerStartIndex);
+    }
+
+    // ここから先は現在の原稿を差し替える。既存の原稿がある場合は
+    // 確認し、差し替え前の内容をバックアップとして退避する。
+    const hasExistingManuscript =
+        (editor.value.trim() !== '' && editor.value !== DEFAULT_TEXT) ||
+        (titleInput.value.trim() !== '' && titleInput.value !== DEFAULT_TITLE) ||
+        (authorInput.value.trim() !== '' && authorInput.value !== DEFAULT_AUTHOR);
+    if (hasExistingManuscript) {
+        const currentChars = visibleCharacterCount(editor.value).toLocaleString('ja-JP');
+        const ok = window.confirm(
+            `現在の原稿（${currentChars}字）を「${file.name}」の内容で置き換えますか？\n` +
+            '置き換える前の内容は、バックアップとしてブラウザ内に退避します（直近1世代のみ）。'
+        );
+        if (!ok) {
+            txtFileInput.value = '';
+            return;
+        }
+        try {
+            localStorage.setItem(BACKUP_KEY, JSON.stringify({
+                savedAt: new Date().toISOString(),
+                title: titleInput.value,
+                author: authorInput.value,
+                text: editor.value
+            }));
+        } catch (error) {
+            console.warn('読込前バックアップを保存できませんでした。', error);
+            const proceed = window.confirm(
+                'バックアップを保存できませんでした（容量上限の可能性）。\n' +
+                'このまま置き換えると、現在の原稿は失われます。続けますか？'
+            );
+            if (!proceed) {
+                txtFileInput.value = '';
+                return;
+            }
+        }
     }
 
     if (foundTitle) titleInput.value = foundTitle;
@@ -908,33 +1035,35 @@ txtFileInput.addEventListener('change', async () => {
 
     editor.value = contentLines.slice(start, end).join('\n');
 
-    saveState();
+    savePending = true;
+    flushSave();
     updateTabTitle();
     queueRender();
 });
 
 async function printNovel() {
-    saveState();
+    savePending = true;
+    flushSave();
     if (document.fonts && document.fonts.ready) {
         await document.fonts.ready;
     }
-    renderPreview();
+    renderPreview(true);
     updateTabTitle();
     requestAnimationFrame(() => window.print());
 }
 
 editor.addEventListener('input', () => {
-    saveState();
+    scheduleSave();
     queueRender();
 });
 
 titleInput.addEventListener('input', () => {
-    saveState();
+    scheduleSave();
     updateTabTitle();
     queueRender();
 });
 authorInput.addEventListener('input', () => {
-    saveState();
+    scheduleSave();
     updateTabTitle();
     queueRender();
 });
@@ -942,7 +1071,7 @@ loadTextButton.addEventListener('click', loadTextFile);
 pageBreakButton.addEventListener('click', () => insertAtCursor('［改ページ］'));
 downloadTextButton.addEventListener('click', downloadText);
 printButton.addEventListener('click', printNovel);
-window.addEventListener('beforeprint', renderPreview);
+window.addEventListener('beforeprint', () => renderPreview(true));
 window.addEventListener('resize', applyPreviewScale);
 
 toggleSettingsButton.addEventListener('click', () => {
@@ -951,7 +1080,8 @@ toggleSettingsButton.addEventListener('click', () => {
 
 [coverPosSelect, coverAlignSelect, coverWritingModeSelect, titleSizeSelect, authorSizeSelect, bodyFontSelect, bodyOrientationSelect, bodyFontSizeSelect, printSizeSelect].forEach(el => {
     el.addEventListener('change', () => {
-        saveState();
+        savePending = true;
+        flushSave();
         applyBodySettings();
         applyPrintSettings();
         queueRender();
@@ -959,13 +1089,22 @@ toggleSettingsButton.addEventListener('click', () => {
 });
 
 authorPrefixInput.addEventListener('input', () => {
-    saveState();
+    scheduleSave();
     queueRender();
+});
+
+// デバウンス中の保存を取りこぼさない: 離脱・タブ切替・非表示化で即保存
+window.addEventListener('beforeunload', flushSave);
+window.addEventListener('pagehide', flushSave);
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+        flushSave();
+    }
 });
 
 loadState();
 if (document.fonts && document.fonts.ready) {
-    document.fonts.ready.then(renderPreview);
+    document.fonts.ready.then(() => renderPreview(true));
 } else {
-    renderPreview();
+    renderPreview(true);
 }
